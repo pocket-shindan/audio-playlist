@@ -27,6 +27,8 @@ main{flex:1;overflow-y:auto;padding:0 12px 12px}
 .bar{display:flex;gap:8px;margin:6px 0 10px;flex-wrap:wrap}
 .row{display:flex;align-items:center;gap:8px;background:#1f2937;border-radius:12px;padding:8px 10px;margin-bottom:6px}
 .row.now{outline:2px solid #2563eb}
+.h{font-size:22px;color:#9ca3af;padding:4px 8px;touch-action:none;cursor:grab;user-select:none;-webkit-user-select:none}
+.row.drag{background:#374151;outline:2px dashed #60a5fa}
 .row .t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .row .s{color:#9ca3af;font-size:12px}
 .row input[type=checkbox]{width:22px;height:22px}
@@ -56,6 +58,7 @@ dialog .lst{max-height:50vh;overflow-y:auto}
   <div class="seek"><span id="cur">0:00</span><input type="range" id="seek" min="0" max="1000" value="0"><span id="dur">0:00</span></div>
   <div class="ctl">
     <button class="ic" id="shuf" title="シャッフル">🔀</button>
+    <button class="ic" id="auto" title="曲が終わったら次へ自動再生">連続</button>
     <button class="ic" id="prev">⏮</button>
     <button class="ic pri" id="play">▶</button>
     <button class="ic" id="next">⏭</button>
@@ -124,7 +127,8 @@ function rowHtml(t, i, mode) {
   let right = "";
   if (mode === "lib") right = `<button class="ic" data-a="addto" data-id="${t.id}">＋リスト</button><button class="ic danger" data-a="del" data-id="${t.id}">🗑</button>`;
   else right = `<button class="ic" data-a="up" data-i="${i}">↑</button><button class="ic" data-a="down" data-i="${i}">↓</button><button class="ic danger" data-a="rm" data-i="${i}">✕</button>`;
-  return `<div class="row${now}"><div class="t" data-a="play" data-i="${i}"><div>${esc(t.name)}</div><div class="s">${mb(t.size)}</div></div>${right}</div>`;
+  const handle = mode === "list" ? `<span class="h" title="ドラッグで並べ替え">≡</span>` : "";
+  return `<div class="row${now}" data-tid="${t.id}">${handle}<div class="t" data-a="play" data-i="${i}"><div>${esc(t.name)}</div><div class="s">${mb(t.size)}</div></div>${right}</div>`;
 }
 function render() {
   renderTabs();
@@ -182,7 +186,10 @@ function prev() {
 }
 function toggle() { if (!au.src) return; au.paused ? au.play() : au.pause(); }
 
-au.onended = () => next(true);
+let autoNext = localStorage.getItem("autoNext") === "1";   // 初期は OFF（曲が終わったら止まる）
+$("auto").classList.toggle("on", autoNext);
+$("auto").onclick = () => { autoNext = !autoNext; localStorage.setItem("autoNext", autoNext ? "1" : "0"); $("auto").classList.toggle("on", autoNext); };
+au.onended = () => { if (autoNext || repeat === 2) next(true); else { $("play").textContent = "▶"; au.currentTime = 0; } };
 au.onplay = () => $("play").textContent = "⏸";
 au.onpause = () => $("play").textContent = "▶";
 au.ontimeupdate = () => {
@@ -272,6 +279,32 @@ $("main").onclick = async (e) => {
     await DB.del("lists", l.id); lists = lists.filter(x => x !== l); view = "lib"; render();
   }
 };
+
+// ---------- ドラッグで並べ替え（プレイリスト内） ----------
+let drag = null;
+$("main").addEventListener("pointerdown", (e) => {
+  const h = e.target.closest(".h"); if (!h) return;
+  const row = h.closest(".row"); drag = {row}; row.classList.add("drag");
+  h.setPointerCapture(e.pointerId); e.preventDefault();
+});
+$("main").addEventListener("pointermove", (e) => {
+  if (!drag) return;
+  const m = $("main"), mr = m.getBoundingClientRect();
+  if (e.clientY < mr.top + 50) m.scrollTop -= 12; else if (e.clientY > mr.bottom - 50) m.scrollTop += 12;
+  const el = document.elementFromPoint(e.clientX, e.clientY), over = el && el.closest(".row[data-tid]");
+  if (!over || over === drag.row) return;
+  const r = over.getBoundingClientRect();
+  if (e.clientY < r.top + r.height / 2) over.before(drag.row); else over.after(drag.row);
+});
+async function endDrag() {
+  if (!drag) return;
+  drag.row.classList.remove("drag"); drag = null;
+  const l = lists.find(x => x.id === view); if (!l) return;
+  l.ids = [...$("main").querySelectorAll(".row[data-tid]")].map(r => r.dataset.tid);
+  await saveList(l); render();
+}
+$("main").addEventListener("pointerup", endDrag);
+$("main").addEventListener("pointercancel", endDrag);
 
 // ---------- 起動 ----------
 (async () => {
