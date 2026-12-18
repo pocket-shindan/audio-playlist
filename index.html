@@ -53,8 +53,10 @@ dialog .lst{max-height:50vh;overflow-y:auto}
 <body>
 <header>
   <h1>🎧 音声プレイリスト</h1>
+  <button class="ic" id="bkBtn" title="バックアップ" aria-label="バックアップ">💾</button>
   <button class="pri" id="addBtn">＋ ファイル追加</button>
   <input type="file" id="file" accept="audio/*,.mp3,.m4a,.wav,.aac,.flac,.ogg,.caf" multiple hidden>
+  <input type="file" id="bkFile" hidden>
 </header>
 <div class="tabs" id="tabs"></div>
 <main id="main"></main>
@@ -362,6 +364,80 @@ async function endDrag() {
 }
 $("main").addEventListener("pointerup", endDrag);
 $("main").addEventListener("pointercancel", endDrag);
+
+// ---------- バックアップ（書き出し／取り込み） ----------
+// 形式（.aplbak）: [先頭4バイト=目次の長さ(リトルエンディアン)][目次JSON(UTF-8)][音声データを順につなげたもの]
+const BK_MAGIC = "audio-playlist-backup";
+function buildBackup() {
+  let off = 0;
+  const meta = tracks.map(t => { const m = {id: t.id, name: t.name, size: t.size, added: t.added, type: t.blob.type || "", off, len: t.blob.size}; off += t.blob.size; return m; });
+  const head = new TextEncoder().encode(JSON.stringify({magic: BK_MAGIC, v: 1, exported: Date.now(), tracks: meta, lists}));
+  const len = new Uint8Array(4); new DataView(len.buffer).setUint32(0, head.length, true);
+  return new Blob([len, head, ...tracks.map(t => t.blob)], {type: "application/octet-stream"});
+}
+function bkName() {
+  const d = new Date(), p = (n) => String(n).padStart(2, "0");
+  return `音声プレイリスト_バックアップ_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}.aplbak`;
+}
+async function exportBackup() {
+  if (!tracks.length && !lists.length) { alert("保存されている音声もプレイリストもありません"); return; }
+  const blob = buildBackup(), name = bkName();
+  const file = new File([blob], name, {type: "application/octet-stream"});
+  let done = false;
+  if (navigator.canShare && navigator.canShare({files: [file]})) {   // iPhone: 共有シート →「"ファイル"に保存」
+    try { await navigator.share({files: [file]}); done = true; }
+    catch (e) { if (e.name === "AbortError") return; }                // やめたときは何もしない
+  }
+  if (!done) {   // PC など: ダウンロード
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name;
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  }
+  localStorage.setItem("lastBackup", String(Date.now()));
+}
+async function importBackup(f) {
+  let h;
+  try {
+    const n = new DataView(await f.slice(0, 4).arrayBuffer()).getUint32(0, true);
+    if (n <= 0 || n > f.size - 4) throw 0;
+    h = JSON.parse(new TextDecoder().decode(await f.slice(4, 4 + n).arrayBuffer()));
+    if (h.magic !== BK_MAGIC) throw 0;
+    h.base = 4 + n;
+  } catch (e) { alert("このファイルは音声プレイリストのバックアップではありません"); return; }
+  const map = {}; let add = 0, skip = 0, addL = 0, mergeL = 0;
+  for (const m of h.tracks) {
+    const same = byId(m.id) || tracks.find(t => t.name === m.name && t.size === m.size);
+    if (same) { map[m.id] = same.id; skip++; continue; }
+    const blob = f.slice(h.base + m.off, h.base + m.off + m.len, m.type);
+    const t = {id: m.id, name: m.name, size: m.size, blob, added: m.added};
+    await DB.put("tracks", t); tracks.push(t); map[m.id] = t.id; add++;
+  }
+  for (const l of h.lists) {
+    const ids = l.ids.map(k => map[k]).filter(Boolean);
+    const cur = lists.find(x => x.id === l.id);
+    if (cur) { const more = ids.filter(k => !cur.ids.includes(k)); if (more.length) { cur.ids.push(...more); await saveList(cur); mergeL++; } }
+    else { const nl = {id: l.id, name: l.name, ids}; lists.push(nl); await saveList(nl); addL++; }
+  }
+  tracks.sort((a, b) => a.added - b.added);
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+  render();
+  alert(`取り込みました\n音声: ${add}件追加（${skip}件は追加済みのためスキップ）\nプレイリスト: ${addL}件追加、${mergeL}件に曲を足しました`);
+}
+$("bkBtn").onclick = () => {
+  const last = +localStorage.getItem("lastBackup") || 0;
+  const total = tracks.reduce((s, t) => s + t.blob.size, 0);
+  const d = ask(`<b>💾 バックアップ</b>
+<p style="font-size:14px;color:#d1d5db;margin:8px 0">音声とプレイリストは、このアプリの中（Safari のデータ）にだけ保存されています。Safari のデータを消したり、ホーム画面のアプリを削除したりすると消えるので、ときどき書き出して「ファイル」アプリに保存してください。</p>
+<p style="font-size:13px;color:#9ca3af;margin:8px 0">音声 ${tracks.length}件・プレイリスト ${lists.length}件（約 ${mb(total)}）<br>前回の書き出し: ${last ? new Date(last).toLocaleString("ja-JP") : "まだありません"}</p>
+<div style="display:flex;flex-direction:column;gap:8px">
+<button class="pri" id="bkOut">書き出す（ファイルに保存）</button>
+<button id="bkIn">取り込む（バックアップから戻す）</button>
+<button id="c">閉じる</button></div>
+<p style="font-size:12px;color:#9ca3af;margin:8px 0 0">取り込みは今のデータに足すだけで、今ある曲やリストは消えません。同じ曲は二重になりません。</p>`);
+  $("c").onclick = () => d.close();
+  $("bkOut").onclick = async () => { d.close(); await exportBackup(); };
+  $("bkIn").onclick = () => { d.close(); $("bkFile").click(); };
+};
+$("bkFile").onchange = async (e) => { const f = e.target.files[0]; e.target.value = ""; if (f) await importBackup(f); };
 
 // ---------- 起動 ----------
 (async () => {
