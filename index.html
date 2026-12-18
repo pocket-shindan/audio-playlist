@@ -186,26 +186,31 @@ function ensureAudio() {
 }
 // ---------- 頭切れ対策（2026-12-18） ----------
 // 止まっていた音の出口（Web Audio・Bluetooth イヤホン）が動き出すまでの一瞬に再生が始まると、頭が欠ける。
-// 手で再生を始めるときは、音量0で少し先に動かして出口を起こしてから、始めたい位置に戻して音量を上げる。
+// 手で再生を始めるときは、消音（muted）で少し先に動かして出口を起こしてから、始めたい位置に戻して消音を解く。
+// 2026-12-18: 最初は gain を 0 にして黙らせていたが、iPhone では起こしている間に gain が効かず、頭が二重に聞こえた。
+//   iPhone でも確実に効く audio.muted を使う（gain も 0 にしておく）
 const WARM_MS = 300;
 let warming = false, warmToken = 0;
 function startPlay(pos, warm) {
   ensureAudio();
   const tok = ++warmToken;
-  if (!warm || !gainNode) { warming = false; applyVol(); au.play().catch(() => {}); return; }
+  if (!warm) { warming = false; au.muted = false; applyVol(); au.play().catch(() => {}); return; }
   warming = true;
-  gainNode.gain.cancelScheduledValues(0); gainNode.gain.value = 0;
-  au.play().catch(() => { if (tok === warmToken) { warming = false; applyVol(); } });
+  au.muted = true;
+  if (gainNode) { gainNode.gain.cancelScheduledValues(0); gainNode.gain.value = 0; }
+  let done = false;
+  const fin = () => { if (done || tok !== warmToken) return; done = true; warming = false; au.muted = false; if (fadeTimer === null) applyVol(); };
+  au.play().catch(fin);
   setTimeout(() => {
     if (tok !== warmToken) return;
+    let went = false;
     const go = () => {
-      if (tok !== warmToken) return;
-      let done = false;
-      const fin = () => { if (done || tok !== warmToken) return; done = true; warming = false; if (fadeTimer === null) applyVol(); };
-      au.addEventListener("seeked", fin, {once: true}); setTimeout(fin, 400);   // 戻し終わってから音量を上げる
+      if (went || tok !== warmToken) return; went = true;
+      au.addEventListener("seeked", () => setTimeout(fin, 60), {once: true});   // 戻し終わってから消音を解く
+      setTimeout(fin, 500);                                                     // seeked が来なくても必ず解く
       au.currentTime = pos;
     };
-    if (ctx.state === "running") go(); else ctx.resume().then(go, go);
+    if (!ctx || ctx.state === "running") go(); else { ctx.resume().then(go, go); setTimeout(go, 500); }
   }, WARM_MS);
 }
 function applyVol() { if (gainNode) gainNode.gain.value = vol; else au.volume = vol; }
