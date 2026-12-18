@@ -20,6 +20,7 @@ button:active{background:#4b5563}
 button.pri{background:#2563eb}
 button.danger{background:#7f1d1d}
 button.ic{padding:9px 11px;min-width:42px}
+.row button.ic{padding:9px 8px;min-width:36px}
 .tabs{display:flex;gap:6px;padding:0 12px 8px;overflow-x:auto;white-space:nowrap}
 .tabs button{border-radius:20px;padding:7px 14px;background:#1f2937}
 .tabs button.on{background:#2563eb}
@@ -130,10 +131,11 @@ function renderTabs() {
 function rowHtml(t, i, mode) {
   const now = queue[qi] === t.id ? " now" : "";
   let right = "";
-  if (mode === "lib") right = `<button class="ic" data-a="addto" data-id="${t.id}">＋リスト</button><button class="ic danger" data-a="del" data-id="${t.id}">🗑</button>`;
-  else right = `<button class="ic" data-a="up" data-i="${i}">↑</button><button class="ic" data-a="down" data-i="${i}">↓</button><button class="ic danger" data-a="rm" data-i="${i}">✕</button>`;
+  const playBtn = `<button class="ic pri" data-a="play" data-i="${i}" aria-label="再生">▶</button>`;
+  if (mode === "lib") right = playBtn + `<button class="ic" data-a="addto" data-id="${t.id}">＋リスト</button><button class="ic danger" data-a="del" data-id="${t.id}">🗑</button>`;
+  else right = playBtn + `<button class="ic" data-a="up" data-i="${i}">↑</button><button class="ic" data-a="down" data-i="${i}">↓</button><button class="ic danger" data-a="rm" data-i="${i}">✕</button>`;
   const handle = mode === "list" ? `<span class="h" title="ドラッグで並べ替え">≡</span>` : "";
-  return `<div class="row${now}" data-tid="${t.id}">${handle}<div class="t" data-a="play" data-i="${i}"><div>${esc(t.name)}</div><div class="s">${mb(t.size)}</div></div>${right}</div>`;
+  return `<div class="row${now}" data-tid="${t.id}">${handle}<div class="t"><div>${esc(t.name)}</div><div class="s">${mb(t.size)}</div></div>${right}</div>`;
 }
 function render() {
   renderTabs();
