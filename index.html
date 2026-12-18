@@ -27,7 +27,13 @@ button.ic{padding:9px 11px;min-width:42px}
 main{flex:1;overflow-y:auto;padding:0 12px 12px}
 .bar{display:flex;gap:8px;margin:6px 0 10px;flex-wrap:wrap}
 .row{display:flex;align-items:center;gap:8px;background:#1f2937;border-radius:12px;padding:8px 10px;margin-bottom:6px}
-.row.now{outline:2px solid #2563eb}
+.row{cursor:pointer}
+.row.now{box-shadow:inset 5px 0 0 #22c55e}                  /* 鳴っている曲: 左に緑の線 */
+.row.sel{outline:2px solid #3b82f6;outline-offset:-2px}     /* 次に ▶ で鳴る曲（選んだ曲）: 青い枠 */
+.row .s b{color:#4ade80;font-weight:normal}
+.row .s i{color:#60a5fa;font-style:normal}
+.bar .hint{font-size:12px;color:#9ca3af;align-self:center}
+#np .nx{color:#60a5fa}
 .h{font-size:22px;color:#9ca3af;padding:4px 8px;touch-action:none;cursor:grab;user-select:none;-webkit-user-select:none}
 .row.drag{background:#374151;outline:2px dashed #60a5fa}
 .row .t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -85,7 +91,7 @@ dialog .lst{max-height:50vh;overflow-y:auto}
 <script>
 "use strict";
 // アプリの版。sw.js の audio-playlist-vN と同じ番号にする（iPhone で新しい版になったかを画面右下で確かめるため）
-const APP_VER = "v13";
+const APP_VER = "v14";
 document.getElementById("ver").textContent = APP_VER;
 // ---------- IndexedDB ----------
 const DB = {
@@ -121,6 +127,7 @@ let lists = [];         // {id,name,ids:[]}
 let view = "lib";       // "lib" | playlist id
 let queue = [];         // 再生中の track id の並び
 let qi = -1;            // queue の位置
+let sel = null;         // 選んだ曲（青い枠）の track id。下の ▶ で鳴るのはこの曲
 let shuffle = false, repeat = 0; // 0:なし 1:全曲 2:1曲
 const speeds = [1, 1.25, 1.5, 2, 0.75];
 let spdI = 0, urlNow = null;
@@ -138,21 +145,23 @@ function renderTabs() {
     lists.map(l => `<button class="${view === l.id ? "on" : ""}" data-v="${l.id}">${esc(l.name)}(${l.ids.length})</button>`).join("") +
     `<button data-v="__new">＋ 新規リスト</button>`;
 }
+// 2026-12-18: 行をタップすると「選ぶ」だけ（青い枠）。鳴らすのは下の ▶。再生中に選ぶと「次に鳴らす曲」の予約になり、今の曲は止まらない
 function rowHtml(t, i, mode) {
-  const now = queue[qi] === t.id ? " now" : "";
+  const playing = hasTrack() && queue[qi] === t.id && !isPaused(), picked = sel === t.id;
+  const cls = (playing ? " now" : "") + (picked ? " sel" : "");
+  const tag = playing ? " <b>● 再生中</b>" : (picked ? " <i>▶ 次はこれ</i>" : "");
   let right = "";
-  const playBtn = `<button class="ic pri" data-a="play" data-i="${i}" aria-label="再生">▶</button>`;
-  if (mode === "lib") right = playBtn + `<button class="ic" data-a="addto" data-id="${t.id}">＋リスト</button><button class="ic danger" data-a="del" data-id="${t.id}">🗑</button>`;
-  else right = playBtn + `<button class="ic" data-a="up" data-i="${i}">↑</button><button class="ic" data-a="down" data-i="${i}">↓</button><button class="ic danger" data-a="rm" data-i="${i}">✕</button>`;
+  if (mode === "lib") right = `<button class="ic" data-a="addto" data-id="${t.id}">＋リスト</button><button class="ic danger" data-a="del" data-id="${t.id}">🗑</button>`;
+  else right = `<button class="ic" data-a="up" data-i="${i}">↑</button><button class="ic" data-a="down" data-i="${i}">↓</button><button class="ic danger" data-a="rm" data-i="${i}">✕</button>`;
   const handle = mode === "list" ? `<span class="h" title="ドラッグで並べ替え">≡</span>` : "";
-  return `<div class="row${now}" data-tid="${t.id}">${handle}<div class="t"><div>${esc(t.name)}</div><div class="s">${mb(t.size)}</div></div>${right}</div>`;
+  return `<div class="row${cls}" data-tid="${t.id}">${handle}<div class="t"><div>${esc(t.name)}</div><div class="s">${mb(t.size)}${tag}</div></div>${right}</div>`;
 }
 function render() {
   renderTabs();
   const m = $("main");
   if (view === "lib") {
     m.innerHTML = tracks.length
-      ? `<div class="bar"><button data-a="playall">▶ 全部再生</button></div>` + tracks.map((t, i) => rowHtml(t, i, "lib")).join("")
+      ? `<div class="bar"><button data-a="playall">▶ 全部再生</button><span class="hint">曲をタップで選ぶ（青い枠）→ 下の ▶ で再生</span></div>` + tracks.map((t, i) => rowHtml(t, i, "lib")).join("")
       : `<div class="empty">「＋ ファイル追加」で、iPhoneの「ファイル」アプリから音声を選んでください。<br>一度追加すれば、アプリ内に保存されて次回からそのまま聴けます。</div>`;
   } else {
     const l = lists.find(x => x.id === view);
@@ -274,8 +283,8 @@ function bufStop() {
   bufPlaying = false;
   if (bufSrc) { const s = bufSrc; bufSrc = null; try { s.stop(); } catch (e) {} }
 }
-function prefetchNext() {
-  const nx = byId(queue[qi + 1] ?? (repeat === 1 ? queue[0] : undefined));
+function prefetchNext() {   // 次に鳴る曲（予約があれば予約した曲）を先に読み込んでおく
+  const nx = byId(sel && sel !== queue[qi] ? sel : (queue[qi + 1] ?? (repeat === 1 ? queue[0] : undefined)));
   if (nx && canBuf(nx) && !decoded.has(nx.id)) getBuffer(nx).catch(() => {});
 }
 // 曲の長さ（秒）を調べて保存する（先読みにするか決めるため）
@@ -311,11 +320,30 @@ let ticker = null;
 function startTicker() { if (ticker) return; ticker = setInterval(() => { updTime(); if (mode !== "buf" || !bufPlaying) { clearInterval(ticker); ticker = null; } }, 250); }
 function updTime() { const c = curTime(), d = curDur(); $("cur").textContent = fmt(c); $("dur").textContent = fmt(d); if (d && !seeking) $("seek").value = c / d * 1000; }
 function setPos() { try { if ("mediaSession" in navigator && navigator.mediaSession.setPositionState && curDur() > 0) navigator.mediaSession.setPositionState({duration: curDur(), position: Math.min(curTime(), curDur()), playbackRate: mode === "buf" ? 1 : au.playbackRate}); } catch (e) {} }
-function onPlayUI() { $("play").textContent = "⏸"; startTicker(); setPos(); }
-function onPauseUI() { $("play").textContent = "▶"; updTime(); setPos(); }
+function onPlayUI() { $("play").textContent = "⏸"; startTicker(); setPos(); render(); }
+function onPauseUI() { $("play").textContent = "▶"; updTime(); setPos(); render(); }
+// ---------- 選ぶ・予約（青い枠） ----------
+function updNP() {   // 下の表示: 鳴っている曲と、予約した次の曲
+  const cur = hasTrack() ? byId(queue[qi]) : null, nx = sel && (!cur || sel !== cur.id) ? byId(sel) : null;
+  $("np").innerHTML = (cur ? esc(cur.name) : "再生していません") + (nx ? `<span class="nx">　次: ${esc(nx.name)}</span>` : "");
+}
+function selectTrack(id) { sel = id; render(); updNP(); if (hasTrack() && !isPaused()) prefetchNext(); }
+function playSel() {   // 青い枠の曲を頭から鳴らす
+  if (!sel || !byId(sel)) return false;
+  let j = queue.indexOf(sel);
+  if (j < 0) { const ids = currentIds(); queue = (ids.includes(sel) ? ids : tracks.map(t => t.id)).slice(); j = queue.indexOf(sel); }
+  playAt(j); return true;
+}
+function advanceSel() {   // 曲が終わったとき: 予約がなければ、青い枠を順番で次の曲へ
+  if (sel && sel !== queue[qi] && byId(sel)) return;
+  sel = qi + 1 < queue.length ? queue[qi + 1] : (repeat === 1 && queue.length ? queue[0] : null);
+  render(); updNP();
+}
 function onEndedAny() {
-  if (autoNext || repeat === 2) next(true);
-  else { if (mode === "buf") kaPause(); seekTo(0); onPauseUI(); }
+  if (repeat === 2) { seekTo(0); resumeAny(); return; }   // 1曲リピート
+  advanceSel();
+  if (autoNext && sel) { playSel(); return; }             // 「連続」: 青い枠の曲（予約、なければ次）を続けて鳴らす
+  if (mode === "buf") kaPause(); seekTo(0); onPauseUI();
 }
 
 function playAt(i) {
@@ -327,7 +355,7 @@ function playAt(i) {
   urlNow = URL.createObjectURL(t.blob);
   au.src = urlNow; au.playbackRate = speeds[spdI];
   ensureAudio();
-  $("np").textContent = t.name;
+  sel = t.id; updNP();
   if ("mediaSession" in navigator) navigator.mediaSession.metadata = new MediaMetadata({title: t.name, artist: "音声プレイリスト"});
   render();
   if (canBuf(t)) {
@@ -341,25 +369,29 @@ function playAt(i) {
     if (!t.dur) probeDur(t).then(async (d) => { if (d && byId(t.id)) { t.dur = d; await DB.put("tracks", t); } });
   }
 }
-function next(auto) {
+function next() {   // ⏭: 予約があればその曲、なければ順番で次の曲を、すぐ鳴らす
+  if (sel && sel !== queue[qi] && playSel()) return;
   if (!queue.length) return;
-  if (auto && repeat === 2) { seekTo(0); resumeAny(); return; }
-  if (qi + 1 < queue.length) playAt(qi + 1);
-  else if (repeat === 1 || !auto) playAt(0);
-  else onPauseUI();
+  playAt(qi + 1 < queue.length ? qi + 1 : 0);
 }
 function prev() {
   if (curTime() > 3 || qi <= 0) { seekTo(0); return; }
   playAt(qi - 1);
 }
-function toggle() {
-  if (!hasTrack()) return;
+function playFromStopped() {   // 止まっているときの ▶: 青い枠が別の曲ならその曲を頭から、同じなら続きから
   cancelFade();
-  if (mode === "buf" && !bufCur) {   // 読み込み中: 押したら取り消し、取り消したあとなら読み込み直す
-    if (bufLoading) { playTok++; bufLoading = false; kaPause(); onPauseUI(); } else playAt(qi);
+  if (sel && sel !== queue[qi] && byId(sel)) { playSel(); return; }
+  if (hasTrack()) { resumeAny(); return; }
+  if (!sel) sel = currentIds()[0] || null;   // まだ何も選んでいなければ、いま見ている一覧の最初の曲
+  playSel();
+}
+function toggle() {
+  if (hasTrack() && mode === "buf" && !bufCur) {   // 読み込み中: 押したら取り消し、取り消したあとなら読み込み直す
+    if (bufLoading) { playTok++; bufLoading = false; kaPause(); onPauseUI(); } else if (!playSel()) playAt(qi);
     return;
   }
-  if (isPaused()) resumeAny(); else pauseAny();
+  if (hasTrack() && !isPaused()) { cancelFade(); pauseAny(); return; }   // 再生中は一時停止だけ（予約しても止めない）
+  playFromStopped();
 }
 
 let autoNext = localStorage.getItem("autoNext") === "1";   // 初期は OFF（曲が終わったら止まる）
@@ -389,7 +421,7 @@ $("spd").onclick = () => {
 };
 if ("mediaSession" in navigator) {
   const ms = navigator.mediaSession;
-  ms.setActionHandler("play", () => { if (hasTrack() && isPaused()) { cancelFade(); resumeAny(); } });
+  ms.setActionHandler("play", () => { if (!hasTrack() || isPaused()) playFromStopped(); });
   ms.setActionHandler("pause", () => { if (hasTrack()) pauseAny(); });
   ms.setActionHandler("previoustrack", prev); ms.setActionHandler("nexttrack", () => next(false));
 }
@@ -441,15 +473,19 @@ $("tabs").onclick = async (e) => {
   render();
 };
 $("main").onclick = async (e) => {
-  const el = e.target.closest("[data-a]"); if (!el) return;
+  const el = e.target.closest("[data-a]");
+  if (!el) {   // 行（ボタン・≡ 以外）をタップ → 選ぶだけ。鳴らさない
+    const row = e.target.closest(".row[data-tid]");
+    if (row && !e.target.closest(".h")) selectTrack(row.dataset.tid);
+    return;
+  }
   const a = el.dataset.a, i = +el.dataset.i, id = el.dataset.id;
   const l = lists.find(x => x.id === view);
-  if (a === "play") startQueue(currentIds(), i);
-  else if (a === "playall") { const ids = currentIds(); if (ids.length) startQueue(ids, 0); }
+  if (a === "playall") { const ids = currentIds(); if (ids.length) startQueue(ids, 0); }
   else if (a === "addto") { if (!lists.length) { await newList(id); render(); } else pickList(id); }
   else if (a === "del") {
     if (!confirm("この音声をアプリから削除します（元のファイルは消えません）。プレイリストからも外れます。")) return;
-    await DB.del("tracks", id); tracks = tracks.filter(t => t.id !== id); decoded.delete(id);
+    await DB.del("tracks", id); tracks = tracks.filter(t => t.id !== id); decoded.delete(id); if (sel === id) { sel = null; updNP(); }
     for (const x of lists) if (x.ids.includes(id)) { x.ids = x.ids.filter(k => k !== id); await saveList(x); }
     render();
   }
