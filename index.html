@@ -83,7 +83,7 @@ dialog .lst{max-height:50vh;overflow-y:auto}
 <script>
 "use strict";
 // アプリの版。sw.js の audio-playlist-vN と同じ番号にする（iPhone で新しい版になったかを画面右下で確かめるため）
-const APP_VER = "v11";
+const APP_VER = "v12";
 document.getElementById("ver").textContent = APP_VER;
 // ---------- IndexedDB ----------
 const DB = {
@@ -188,38 +188,7 @@ function ensureAudio() {
     } catch (e) { ctx = null; gainNode = null; }
   }
   if (ctx && ctx.state !== "running") ctx.resume().catch(() => {});   // iPhone は "interrupted" になることもある
-  if (!warming) applyVol();
 }
-// ---------- 頭切れ対策（2026-12-18） ----------
-// 止まっていた音の出口（Web Audio・Bluetooth イヤホン）が動き出すまでの一瞬に再生が始まると、頭が欠ける。
-// 手で再生を始めるときは、まず「完全な無音」（0 だけのデータ）を Web Audio で流して出口を起こし、
-// 0.3 秒たってから曲を始めたい位置から1回だけ再生する（曲は1回しか鳴らさないので二重にならない）。
-// 経緯（2026-12-18）: 曲を先に鳴らして gain=0 や muted で黙らせる方式は、iPhone では黙らず頭が二重に聞こえた（v9・v10）。
-// iPhone は、その audio を一度も手で再生していないと、遅らせた play() を受け付けないことがあるので、最初の1回はすぐ再生する。
-const WARM_MS = 300;
-let warming = false, warmToken = 0, unlocked = false;
-function playNow() {
-  warming = false; au.muted = false;
-  if (fadeTimer === null) applyVol();
-  au.play().then(() => { unlocked = true; }).catch(() => { $("play").textContent = "▶"; });
-}
-function startPlay(pos, warm) {
-  ensureAudio();
-  const tok = ++warmToken;
-  if (!warm || !ctx || !unlocked) { playNow(); return; }
-  warming = true; $("play").textContent = "⏸";
-  try {   // 無音を流す（ここで出口が起きる）
-    const b = ctx.createBuffer(1, Math.ceil(ctx.sampleRate * (WARM_MS + 200) / 1000), ctx.sampleRate);
-    const s = ctx.createBufferSource(); s.buffer = b; s.connect(ctx.destination); s.start();
-  } catch (e) {}
-  let went = false;
-  const go = () => { if (went || tok !== warmToken) return; went = true; au.currentTime = pos; playNow(); };
-  setTimeout(() => {
-    if (tok !== warmToken) return;
-    if (ctx.state === "running") go(); else { ctx.resume().then(go, go); setTimeout(go, 500); }
-  }, WARM_MS);
-}
-function cancelWarm() { if (!warming) return false; warmToken++; warming = false; $("play").textContent = "▶"; return true; }
 function applyVol() { if (gainNode) gainNode.gain.value = vol; else au.volume = vol; }
 function cancelFade() {
   if (fadeTimer === null) return;
@@ -228,7 +197,7 @@ function cancelFade() {
   applyVol(); $("fade").classList.remove("on"); $("fade").textContent = "フェードアウト";
 }
 function fadeOut() {
-  if (au.paused || !au.src || warming) return;
+  if (!hasTrack() || isPaused()) return;
   if (fadeTimer !== null) { cancelFade(); return; }   // フェード中にもう一度押すと取り消し
   ensureAudio();
   const d = +$("fsec").value;
@@ -244,64 +213,176 @@ function fadeOut() {
   $("fade").classList.add("on"); $("fade").textContent = "フェード中…（取消）";
   fadeTimer = setTimeout(() => {
     fadeTimer = null;
-    // 音量は 0 のまま止める（ここで元に戻すと、止まりきる前に一瞬大きな音が出る）。元の音量は次に再生を始めるとき（onplay）に戻す
+    // 音量は 0 のまま止める（ここで元に戻すと、止まりきる前に一瞬大きな音が出る）。元の音量は次に再生を始めるときに戻す
     if (gainNode) { gainNode.gain.cancelScheduledValues(0); gainNode.gain.value = 0; } else au.volume = 0;
-    au.pause(); $("fade").classList.remove("on"); $("fade").textContent = "フェードアウト";
+    pauseAny(); $("fade").classList.remove("on"); $("fade").textContent = "フェードアウト";
   }, d * 1000 + 100);
 }
 $("vol").value = Math.round(vol * 100);
-$("vol").oninput = () => { vol = $("vol").value / 100; localStorage.setItem("vol", $("vol").value); $("vic").textContent = vol === 0 ? "🔇" : "🔊"; if (fadeTimer === null && !warming) applyVol(); };
+$("vol").oninput = () => { vol = $("vol").value / 100; localStorage.setItem("vol", $("vol").value); $("vic").textContent = vol === 0 ? "🔇" : "🔊"; if (fadeTimer === null) applyVol(); };
 $("fade").onclick = fadeOut;
 $("fsec").value = localStorage.getItem("fsec") || "3";
 $("fsec").onchange = () => localStorage.setItem("fsec", $("fsec").value);
 
-function playAt(i, warm = true) {   // warm: 手で始めたとき true（頭切れ対策）。連続再生で自動で次へ行くときは false
+// ---------- 先読み再生（頭のアタックを欠けさせない。2026-12-18） ----------
+// iPhone の audio 要素は鳴りはじめがゲートをかけたように弱くなる（v9〜v11 で確認）。
+// 6 分以内・1x の曲は、先にまるごと読み込んで（デコード）Web Audio で 1 サンプル目から鳴らす（mode "buf"）。
+// それ以外（長い曲・速度を変えたとき）は今までどおり audio 要素で鳴らす（mode "el"）。
+// buf のあいだは無音の audio（ka）を流し続ける: ロック画面の操作・画面を消しても止まらない・マナースイッチでも鳴る、のため。
+const BUF_MAX_SEC = 360;
+let mode = "el";
+let bufCur = null, bufSrc = null, bufT0 = 0, bufOff = 0, bufPlaying = false, bufLoading = false, playTok = 0;
+const decoded = new Map();   // track id -> AudioBuffer（いまの曲と次の曲の2つまで。メモリを使いすぎないため）
+let ka = null;
+if (navigator.audioSession) { try { navigator.audioSession.type = "playback"; } catch (e) {} }
+function silentUrl() {   // 1 秒の無音 WAV（8kHz・16bit・モノラル）
+  const sr = 8000, n = sr, b = new ArrayBuffer(44 + n * 2), v = new DataView(b);
+  const w = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  w(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); w(8, "WAVE"); w(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, "data"); v.setUint32(40, n * 2, true);
+  return URL.createObjectURL(new Blob([b], {type: "audio/wav"}));
+}
+function kaPlay() { if (!ka) { ka = new Audio(silentUrl()); ka.loop = true; } ka.play().catch(() => {}); }
+function kaPause() { if (ka) ka.pause(); }
+async function getBuffer(t) {
+  if (decoded.has(t.id)) { const b = decoded.get(t.id); decoded.delete(t.id); decoded.set(t.id, b); return b; }
+  const ab = await t.blob.arrayBuffer();
+  const b = await new Promise((res, rej) => { const p = ctx.decodeAudioData(ab, res, rej); if (p && p.catch) p.catch(rej); });
+  decoded.set(t.id, b);
+  while (decoded.size > 2) decoded.delete(decoded.keys().next().value);
+  return b;
+}
+function canBuf(t) { return !!(ctx && gainNode) && speeds[spdI] === 1 && t.dur > 0 && t.dur <= BUF_MAX_SEC; }
+function bufStart(pos) {
+  bufStop();
+  const s = ctx.createBufferSource(); s.buffer = bufCur; s.connect(gainNode);
+  s.onended = () => { if (s !== bufSrc) return; bufSrc = null; bufPlaying = false; bufOff = bufCur.duration; onEndedAny(); };
+  bufSrc = s; bufOff = Math.max(0, Math.min(pos, bufCur.duration)); bufT0 = ctx.currentTime;
+  if (fadeTimer === null) applyVol();
+  s.start(0, bufOff); bufPlaying = true; kaPlay(); onPlayUI();
+}
+function bufStop() {
+  if (bufPlaying && bufCur) bufOff = Math.min(bufCur.duration, bufOff + ctx.currentTime - bufT0);
+  bufPlaying = false;
+  if (bufSrc) { const s = bufSrc; bufSrc = null; try { s.stop(); } catch (e) {} }
+}
+function prefetchNext() {
+  const nx = byId(queue[qi + 1] ?? (repeat === 1 ? queue[0] : undefined));
+  if (nx && canBuf(nx) && !decoded.has(nx.id)) getBuffer(nx).catch(() => {});
+}
+// 曲の長さ（秒）を調べて保存する（先読みにするか決めるため）
+function probeDur(t) {
+  return new Promise(res => {
+    const a = new Audio(), u = URL.createObjectURL(t.blob); let done = false;
+    const fin = (d) => { if (done) return; done = true; URL.revokeObjectURL(u); a.removeAttribute("src"); res(d); };
+    a.preload = "metadata"; a.onloadedmetadata = () => fin(isFinite(a.duration) ? a.duration : 0); a.onerror = () => fin(0);
+    setTimeout(() => fin(0), 8000); a.src = u;
+  });
+}
+let filling = false;
+async function fillDurations() {
+  if (filling) return; filling = true;
+  try { for (const t of tracks.slice()) if (!t.dur && byId(t.id)) { const d = await probeDur(t); if (d && byId(t.id)) { t.dur = d; await DB.put("tracks", t); } } }
+  finally { filling = false; }
+}
+
+// ---------- 再生（2つの方式をまとめて扱う） ----------
+const hasTrack = () => qi >= 0 && !!urlNow;
+function curTime() { return mode === "buf" ? (bufPlaying && bufCur ? Math.min(bufCur.duration, bufOff + ctx.currentTime - bufT0) : bufOff) : au.currentTime; }
+function curDur() { return mode === "buf" ? (bufCur ? bufCur.duration : 0) : au.duration; }
+function isPaused() { return mode === "buf" ? !bufPlaying : au.paused; }
+function playNow() { au.muted = false; if (fadeTimer === null) applyVol(); au.play().catch(() => onPauseUI()); }
+function seekTo(t) { if (mode === "buf") { if (bufPlaying) bufStart(t); else bufOff = t; updTime(); setPos(); } else au.currentTime = t; }
+function pauseAny() { if (mode === "buf") { bufStop(); kaPause(); onPauseUI(); } else au.pause(); }
+function resumeAny() {
+  ensureAudio();
+  if (mode === "buf") { if (!bufCur) return; kaPlay(); bufStart(bufOff >= bufCur.duration - 0.01 ? 0 : bufOff); }
+  else playNow();
+}
+let ticker = null;
+function startTicker() { if (ticker) return; ticker = setInterval(() => { updTime(); if (mode !== "buf" || !bufPlaying) { clearInterval(ticker); ticker = null; } }, 250); }
+function updTime() { const c = curTime(), d = curDur(); $("cur").textContent = fmt(c); $("dur").textContent = fmt(d); if (d && !seeking) $("seek").value = c / d * 1000; }
+function setPos() { try { if ("mediaSession" in navigator && navigator.mediaSession.setPositionState && curDur() > 0) navigator.mediaSession.setPositionState({duration: curDur(), position: Math.min(curTime(), curDur()), playbackRate: mode === "buf" ? 1 : au.playbackRate}); } catch (e) {} }
+function onPlayUI() { $("play").textContent = "⏸"; startTicker(); setPos(); }
+function onPauseUI() { $("play").textContent = "▶"; updTime(); setPos(); }
+function onEndedAny() {
+  if (autoNext || repeat === 2) next(true);
+  else { if (mode === "buf") kaPause(); seekTo(0); onPauseUI(); }
+}
+
+function playAt(i) {
   if (i < 0 || i >= queue.length) return;
   const t = byId(queue[i]); if (!t) return;
-  qi = i;
+  qi = i; const tok = ++playTok;
+  cancelFade(); bufStop(); bufLoading = false; au.pause();
   if (urlNow) URL.revokeObjectURL(urlNow);
   urlNow = URL.createObjectURL(t.blob);
-  cancelFade();
   au.src = urlNow; au.playbackRate = speeds[spdI];
-  startPlay(0, warm);
+  ensureAudio();
   $("np").textContent = t.name;
   if ("mediaSession" in navigator) navigator.mediaSession.metadata = new MediaMetadata({title: t.name, artist: "音声プレイリスト"});
   render();
+  if (canBuf(t)) {
+    mode = "buf"; bufCur = null; bufOff = 0; bufLoading = true;
+    kaPlay(); $("play").textContent = "⏸";   // kaPlay はタップの中で呼ぶ（iPhone はタップの中でないと再生を許さない）
+    getBuffer(t).then(
+      (b) => { if (tok !== playTok) return; bufLoading = false; bufCur = b; bufStart(0); prefetchNext(); },
+      () => { if (tok !== playTok) return; bufLoading = false; mode = "el"; kaPause(); playNow(); });
+  } else {
+    mode = "el"; kaPause(); playNow();
+    if (!t.dur) probeDur(t).then(async (d) => { if (d && byId(t.id)) { t.dur = d; await DB.put("tracks", t); } });
+  }
 }
 function next(auto) {
   if (!queue.length) return;
-  if (auto && repeat === 2) { au.currentTime = 0; au.play(); return; }
-  if (qi + 1 < queue.length) playAt(qi + 1, !auto);
-  else if (repeat === 1 || !auto) playAt(0, !auto);
-  else { $("play").textContent = "▶"; }
+  if (auto && repeat === 2) { seekTo(0); resumeAny(); return; }
+  if (qi + 1 < queue.length) playAt(qi + 1);
+  else if (repeat === 1 || !auto) playAt(0);
+  else onPauseUI();
 }
 function prev() {
-  if (au.currentTime > 3 || qi <= 0) { au.currentTime = 0; return; }
+  if (curTime() > 3 || qi <= 0) { seekTo(0); return; }
   playAt(qi - 1);
 }
-function toggle() { if (!au.src) return; cancelFade(); if (cancelWarm()) return; if (au.paused) startPlay(au.currentTime, true); else au.pause(); }
+function toggle() {
+  if (!hasTrack()) return;
+  cancelFade();
+  if (mode === "buf" && !bufCur) {   // 読み込み中: 押したら取り消し、取り消したあとなら読み込み直す
+    if (bufLoading) { playTok++; bufLoading = false; kaPause(); onPauseUI(); } else playAt(qi);
+    return;
+  }
+  if (isPaused()) resumeAny(); else pauseAny();
+}
 
 let autoNext = localStorage.getItem("autoNext") === "1";   // 初期は OFF（曲が終わったら止まる）
 $("auto").classList.toggle("on", autoNext);
 $("auto").onclick = () => { autoNext = !autoNext; localStorage.setItem("autoNext", autoNext ? "1" : "0"); $("auto").classList.toggle("on", autoNext); };
-au.onended = () => { if (autoNext || repeat === 2) next(true); else { $("play").textContent = "▶"; au.currentTime = 0; } };
-au.onplay = () => { $("play").textContent = "⏸"; if (fadeTimer === null && !warming) applyVol(); };
-au.onpause = () => $("play").textContent = "▶";
-au.ontimeupdate = () => {
-  $("cur").textContent = fmt(au.currentTime); $("dur").textContent = fmt(au.duration);
-  if (au.duration && !seeking) $("seek").value = au.currentTime / au.duration * 1000;
-};
+au.onended = () => { if (mode === "el") onEndedAny(); };
+au.onplay = () => { if (mode === "el") { onPlayUI(); if (fadeTimer === null) applyVol(); } };
+au.onpause = () => { if (mode === "el") onPauseUI(); };
+au.ontimeupdate = () => { if (mode === "el") updTime(); };
 let seeking = false;
-$("seek").oninput = () => { seeking = true; if (au.duration) au.currentTime = $("seek").value / 1000 * au.duration; };
-$("seek").onchange = () => seeking = false;
+$("seek").oninput = () => {   // audio 要素はつまみに合わせて動かす。先読みは離したときに動かす（つまむたびに鳴らし直さないため）
+  seeking = true; const d = curDur(); if (!d) return;
+  const t = $("seek").value / 1000 * d;
+  if (mode === "el") au.currentTime = t; else $("cur").textContent = fmt(t);
+};
+$("seek").onchange = () => { seeking = false; const d = curDur(); if (mode === "buf" && d) seekTo($("seek").value / 1000 * d); };
 $("play").onclick = toggle; $("next").onclick = () => next(false); $("prev").onclick = prev;
 $("shuf").onclick = () => { shuffle = !shuffle; $("shuf").classList.toggle("on", shuffle); };
 $("rep").onclick = () => { repeat = (repeat + 1) % 3; $("rep").textContent = repeat === 2 ? "🔂" : "🔁"; $("rep").classList.toggle("on", repeat > 0); };
-$("spd").onclick = () => { spdI = (spdI + 1) % speeds.length; au.playbackRate = speeds[spdI]; $("spd").textContent = speeds[spdI] + "x"; };
+$("spd").onclick = () => {
+  spdI = (spdI + 1) % speeds.length; $("spd").textContent = speeds[spdI] + "x";
+  if (mode === "buf" && speeds[spdI] !== 1 && bufCur) {   // 先読みは速度を変えると音程も変わるので、audio 要素に切り替える
+    const pos = curTime(), playing = bufPlaying;
+    bufStop(); kaPause(); mode = "el"; au.playbackRate = speeds[spdI]; au.currentTime = pos;
+    if (playing) playNow(); else onPauseUI();
+  } else au.playbackRate = speeds[spdI];
+};
 if ("mediaSession" in navigator) {
   const ms = navigator.mediaSession;
-  // ロック画面からは待たずにすぐ再生する（画面が消えている間はタイマーが遅れて、再生が始まらないおそれがあるため）
-  ms.setActionHandler("play", () => { if (au.src) { cancelFade(); startPlay(au.currentTime, false); } }); ms.setActionHandler("pause", () => { cancelWarm(); au.pause(); });
+  ms.setActionHandler("play", () => { if (hasTrack() && isPaused()) { cancelFade(); resumeAny(); } });
+  ms.setActionHandler("pause", () => { if (hasTrack()) pauseAny(); });
   ms.setActionHandler("previoustrack", prev); ms.setActionHandler("nexttrack", () => next(false));
 }
 
@@ -314,7 +395,7 @@ $("file").onchange = async (e) => {
     const t = {id: uid(), name: f.name.replace(/\.[^.]+$/, ""), size: f.size, blob: f, added: Date.now()};
     await DB.put("tracks", t); tracks.push(t); n++;
   }
-  e.target.value = ""; render();
+  e.target.value = ""; render(); fillDurations();
   if (dup) alert(`${n}件追加、${dup}件は追加済みのためスキップしました`);
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
 };
@@ -360,7 +441,7 @@ $("main").onclick = async (e) => {
   else if (a === "addto") { if (!lists.length) { await newList(id); render(); } else pickList(id); }
   else if (a === "del") {
     if (!confirm("この音声をアプリから削除します（元のファイルは消えません）。プレイリストからも外れます。")) return;
-    await DB.del("tracks", id); tracks = tracks.filter(t => t.id !== id);
+    await DB.del("tracks", id); tracks = tracks.filter(t => t.id !== id); decoded.delete(id);
     for (const x of lists) if (x.ids.includes(id)) { x.ids = x.ids.filter(k => k !== id); await saveList(x); }
     render();
   }
@@ -407,7 +488,7 @@ $("main").addEventListener("pointercancel", endDrag);
 const BK_MAGIC = "audio-playlist-backup";
 function buildBackup() {
   let off = 0;
-  const meta = tracks.map(t => { const m = {id: t.id, name: t.name, size: t.size, added: t.added, type: t.blob.type || "", off, len: t.blob.size}; off += t.blob.size; return m; });
+  const meta = tracks.map(t => { const m = {id: t.id, name: t.name, size: t.size, added: t.added, dur: t.dur || 0, type: t.blob.type || "", off, len: t.blob.size}; off += t.blob.size; return m; });
   const head = new TextEncoder().encode(JSON.stringify({magic: BK_MAGIC, v: 1, exported: Date.now(), tracks: meta, lists}));
   const len = new Uint8Array(4); new DataView(len.buffer).setUint32(0, head.length, true);
   return new Blob([len, head, ...tracks.map(t => t.blob)], {type: "application/octet-stream"});
@@ -445,7 +526,7 @@ async function importBackup(f) {
     const same = byId(m.id) || tracks.find(t => t.name === m.name && t.size === m.size);
     if (same) { map[m.id] = same.id; skip++; continue; }
     const blob = f.slice(h.base + m.off, h.base + m.off + m.len, m.type);
-    const t = {id: m.id, name: m.name, size: m.size, blob, added: m.added};
+    const t = {id: m.id, name: m.name, size: m.size, blob, added: m.added, dur: m.dur || 0};
     await DB.put("tracks", t); tracks.push(t); map[m.id] = t.id; add++;
   }
   for (const l of h.lists) {
@@ -456,7 +537,7 @@ async function importBackup(f) {
   }
   tracks.sort((a, b) => a.added - b.added);
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
-  render();
+  render(); fillDurations();
   alert(`取り込みました\n音声: ${add}件追加（${skip}件は追加済みのためスキップ）\nプレイリスト: ${addL}件追加、${mergeL}件に曲を足しました`);
 }
 $("bkBtn").onclick = () => {
@@ -482,6 +563,7 @@ $("bkFile").onchange = async (e) => { const f = e.target.files[0]; e.target.valu
   tracks = (await DB.all("tracks")).sort((a, b) => a.added - b.added);
   lists = await DB.all("lists");
   render();
+  fillDurations();   // 長さが分からない曲（v12 より前に追加した曲など）を調べて保存する
   if ("serviceWorker" in navigator && location.protocol.startsWith("http")) navigator.serviceWorker.register("sw.js").catch(() => {});
 })();
 </script>
