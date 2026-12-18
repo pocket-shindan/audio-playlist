@@ -46,6 +46,8 @@ footer .vol{display:flex;align-items:center;gap:8px;margin-top:8px;font-size:12p
 footer .vol input[type=range]{flex:1;min-width:0}
 footer .vol select{font:inherit;background:#374151;color:inherit;border:0;border-radius:8px;padding:7px 4px}
 footer .vol button.on{background:#b45309}
+#vic{min-width:38px;text-align:right;font-variant-numeric:tabular-nums}
+#vic.boost{color:#f59e0b}
 dialog{background:#1f2937;color:#f3f4f6;border:0;border-radius:14px;max-width:90vw;width:340px}
 dialog::backdrop{background:#0008}
 dialog input[type=text]{width:100%;font:inherit;padding:9px;border-radius:8px;border:0;background:#374151;color:inherit;margin:8px 0}
@@ -66,7 +68,7 @@ dialog .lst{max-height:50vh;overflow-y:auto}
   <div id="np">再生していません</div>
   <div id="ver"></div>
   <div class="seek"><span id="cur">0:00</span><input type="range" id="seek" min="0" max="1000" value="0"><span id="dur">0:00</span></div>
-  <div class="vol"><span id="vic">🔊</span><input type="range" id="vol" min="0" max="100" value="100" aria-label="音量"><button id="fade" title="ゆっくり音を小さくして止める">フェードアウト</button><select id="fsec" aria-label="フェードの長さ"><option value="2">2秒</option><option value="3">3秒</option><option value="5">5秒</option><option value="10">10秒</option></select></div>
+  <div class="vol"><span id="vic">100%</span><input type="range" id="vol" min="0" max="200" value="100" aria-label="音量（100%が元の音量、200%まで上げられる）"><button id="fade" title="ゆっくり音を小さくして止める">フェードアウト</button><select id="fsec" aria-label="フェードの長さ"><option value="2">2秒</option><option value="3">3秒</option><option value="5">5秒</option><option value="10">10秒</option></select></div>
   <div class="ctl">
     <button class="ic" id="shuf" title="シャッフル">🔀</button>
     <button class="ic" id="auto" title="曲が終わったら次へ自動再生">連続</button>
@@ -83,7 +85,7 @@ dialog .lst{max-height:50vh;overflow-y:auto}
 <script>
 "use strict";
 // アプリの版。sw.js の audio-playlist-vN と同じ番号にする（iPhone で新しい版になったかを画面右下で確かめるため）
-const APP_VER = "v12";
+const APP_VER = "v13";
 document.getElementById("ver").textContent = APP_VER;
 // ---------- IndexedDB ----------
 const DB = {
@@ -189,7 +191,8 @@ function ensureAudio() {
   }
   if (ctx && ctx.state !== "running") ctx.resume().catch(() => {});   // iPhone は "interrupted" になることもある
 }
-function applyVol() { if (gainNode) gainNode.gain.value = vol; else au.volume = vol; }
+// 100% を超えるとブースト（リミッターなし。音圧の高い素材は歪むので、歪んだら下げる）。gain が使えないときは 100% まで
+function applyVol() { if (gainNode) gainNode.gain.value = vol; else au.volume = Math.min(1, vol); }
 function cancelFade() {
   if (fadeTimer === null) return;
   clearTimeout(fadeTimer); fadeTimer = null;
@@ -218,8 +221,13 @@ function fadeOut() {
     pauseAny(); $("fade").classList.remove("on"); $("fade").textContent = "フェードアウト";
   }, d * 1000 + 100);
 }
-$("vol").value = Math.round(vol * 100);
-$("vol").oninput = () => { vol = $("vol").value / 100; localStorage.setItem("vol", $("vol").value); $("vic").textContent = vol === 0 ? "🔇" : "🔊"; if (fadeTimer === null) applyVol(); };
+function showVol() { const p = Math.round(vol * 100); $("vic").textContent = p + "%"; $("vic").classList.toggle("boost", p > 100); }
+$("vol").value = Math.round(vol * 100); showVol();
+$("vol").oninput = () => {
+  let p = +$("vol").value;
+  if (p > 95 && p < 105) { p = 100; $("vol").value = 100; }   // 100%（元の音量）に吸いつく
+  vol = p / 100; localStorage.setItem("vol", String(p)); showVol(); if (fadeTimer === null) applyVol();
+};
 $("fade").onclick = fadeOut;
 $("fsec").value = localStorage.getItem("fsec") || "3";
 $("fsec").onchange = () => localStorage.setItem("fsec", $("fsec").value);
