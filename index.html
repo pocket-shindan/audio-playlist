@@ -35,7 +35,9 @@ main{flex:1;overflow-y:auto;padding:0 12px 12px}
 .row input[type=checkbox]{width:22px;height:22px}
 .empty{color:#9ca3af;text-align:center;padding:40px 10px}
 footer{background:#0b1220;padding:10px 12px calc(10px + env(safe-area-inset-bottom));border-top:1px solid #1f2937}
-#np{font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:4px}
+#np{font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:4px;padding-right:34px}
+footer{position:relative}
+#ver{position:absolute;top:12px;right:12px;font-size:11px;color:#6b7280}
 .seek{display:flex;align-items:center;gap:8px;font-size:12px;color:#9ca3af}
 .seek input{flex:1}
 .ctl{display:flex;justify-content:space-between;margin-top:6px}
@@ -62,6 +64,7 @@ dialog .lst{max-height:50vh;overflow-y:auto}
 <main id="main"></main>
 <footer>
   <div id="np">再生していません</div>
+  <div id="ver"></div>
   <div class="seek"><span id="cur">0:00</span><input type="range" id="seek" min="0" max="1000" value="0"><span id="dur">0:00</span></div>
   <div class="vol"><span id="vic">🔊</span><input type="range" id="vol" min="0" max="100" value="100" aria-label="音量"><button id="fade" title="ゆっくり音を小さくして止める">フェードアウト</button><select id="fsec" aria-label="フェードの長さ"><option value="2">2秒</option><option value="3">3秒</option><option value="5">5秒</option><option value="10">10秒</option></select></div>
   <div class="ctl">
@@ -79,6 +82,9 @@ dialog .lst{max-height:50vh;overflow-y:auto}
 
 <script>
 "use strict";
+// アプリの版。sw.js の audio-playlist-vN と同じ番号にする（iPhone で新しい版になったかを画面右下で確かめるため）
+const APP_VER = "v11";
+document.getElementById("ver").textContent = APP_VER;
 // ---------- IndexedDB ----------
 const DB = {
   db: null,
@@ -186,33 +192,34 @@ function ensureAudio() {
 }
 // ---------- 頭切れ対策（2026-12-18） ----------
 // 止まっていた音の出口（Web Audio・Bluetooth イヤホン）が動き出すまでの一瞬に再生が始まると、頭が欠ける。
-// 手で再生を始めるときは、消音（muted）で少し先に動かして出口を起こしてから、始めたい位置に戻して消音を解く。
-// 2026-12-18: 最初は gain を 0 にして黙らせていたが、iPhone では起こしている間に gain が効かず、頭が二重に聞こえた。
-//   iPhone でも確実に効く audio.muted を使う（gain も 0 にしておく）
+// 手で再生を始めるときは、まず「完全な無音」（0 だけのデータ）を Web Audio で流して出口を起こし、
+// 0.3 秒たってから曲を始めたい位置から1回だけ再生する（曲は1回しか鳴らさないので二重にならない）。
+// 経緯（2026-12-18）: 曲を先に鳴らして gain=0 や muted で黙らせる方式は、iPhone では黙らず頭が二重に聞こえた（v9・v10）。
+// iPhone は、その audio を一度も手で再生していないと、遅らせた play() を受け付けないことがあるので、最初の1回はすぐ再生する。
 const WARM_MS = 300;
-let warming = false, warmToken = 0;
+let warming = false, warmToken = 0, unlocked = false;
+function playNow() {
+  warming = false; au.muted = false;
+  if (fadeTimer === null) applyVol();
+  au.play().then(() => { unlocked = true; }).catch(() => { $("play").textContent = "▶"; });
+}
 function startPlay(pos, warm) {
   ensureAudio();
   const tok = ++warmToken;
-  if (!warm) { warming = false; au.muted = false; applyVol(); au.play().catch(() => {}); return; }
-  warming = true;
-  au.muted = true;
-  if (gainNode) { gainNode.gain.cancelScheduledValues(0); gainNode.gain.value = 0; }
-  let done = false;
-  const fin = () => { if (done || tok !== warmToken) return; done = true; warming = false; au.muted = false; if (fadeTimer === null) applyVol(); };
-  au.play().catch(fin);
+  if (!warm || !ctx || !unlocked) { playNow(); return; }
+  warming = true; $("play").textContent = "⏸";
+  try {   // 無音を流す（ここで出口が起きる）
+    const b = ctx.createBuffer(1, Math.ceil(ctx.sampleRate * (WARM_MS + 200) / 1000), ctx.sampleRate);
+    const s = ctx.createBufferSource(); s.buffer = b; s.connect(ctx.destination); s.start();
+  } catch (e) {}
+  let went = false;
+  const go = () => { if (went || tok !== warmToken) return; went = true; au.currentTime = pos; playNow(); };
   setTimeout(() => {
     if (tok !== warmToken) return;
-    let went = false;
-    const go = () => {
-      if (went || tok !== warmToken) return; went = true;
-      au.addEventListener("seeked", () => setTimeout(fin, 60), {once: true});   // 戻し終わってから消音を解く
-      setTimeout(fin, 500);                                                     // seeked が来なくても必ず解く
-      au.currentTime = pos;
-    };
-    if (!ctx || ctx.state === "running") go(); else { ctx.resume().then(go, go); setTimeout(go, 500); }
+    if (ctx.state === "running") go(); else { ctx.resume().then(go, go); setTimeout(go, 500); }
   }, WARM_MS);
 }
+function cancelWarm() { if (!warming) return false; warmToken++; warming = false; $("play").textContent = "▶"; return true; }
 function applyVol() { if (gainNode) gainNode.gain.value = vol; else au.volume = vol; }
 function cancelFade() {
   if (fadeTimer === null) return;
@@ -272,7 +279,7 @@ function prev() {
   if (au.currentTime > 3 || qi <= 0) { au.currentTime = 0; return; }
   playAt(qi - 1);
 }
-function toggle() { if (!au.src) return; cancelFade(); if (au.paused) startPlay(au.currentTime, true); else au.pause(); }
+function toggle() { if (!au.src) return; cancelFade(); if (cancelWarm()) return; if (au.paused) startPlay(au.currentTime, true); else au.pause(); }
 
 let autoNext = localStorage.getItem("autoNext") === "1";   // 初期は OFF（曲が終わったら止まる）
 $("auto").classList.toggle("on", autoNext);
@@ -293,7 +300,8 @@ $("rep").onclick = () => { repeat = (repeat + 1) % 3; $("rep").textContent = rep
 $("spd").onclick = () => { spdI = (spdI + 1) % speeds.length; au.playbackRate = speeds[spdI]; $("spd").textContent = speeds[spdI] + "x"; };
 if ("mediaSession" in navigator) {
   const ms = navigator.mediaSession;
-  ms.setActionHandler("play", () => { if (au.src) { cancelFade(); startPlay(au.currentTime, true); } }); ms.setActionHandler("pause", () => au.pause());
+  // ロック画面からは待たずにすぐ再生する（画面が消えている間はタイマーが遅れて、再生が始まらないおそれがあるため）
+  ms.setActionHandler("play", () => { if (au.src) { cancelFade(); startPlay(au.currentTime, false); } }); ms.setActionHandler("pause", () => { cancelWarm(); au.pause(); });
   ms.setActionHandler("previoustrack", prev); ms.setActionHandler("nexttrack", () => next(false));
 }
 
