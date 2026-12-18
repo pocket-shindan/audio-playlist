@@ -91,7 +91,7 @@ dialog .lst{max-height:50vh;overflow-y:auto}
 <script>
 "use strict";
 // アプリの版。sw.js の audio-playlist-vN と同じ番号にする（iPhone で新しい版になったかを画面右下で確かめるため）
-const APP_VER = "v14";
+const APP_VER = "v15";
 document.getElementById("ver").textContent = APP_VER;
 // ---------- IndexedDB ----------
 const DB = {
@@ -334,8 +334,9 @@ function playSel() {   // 青い枠の曲を頭から鳴らす
   if (j < 0) { const ids = currentIds(); queue = (ids.includes(sel) ? ids : tracks.map(t => t.id)).slice(); j = queue.indexOf(sel); }
   playAt(j); return true;
 }
-function advanceSel() {   // 曲が終わったとき: 予約がなければ、青い枠を順番で次の曲へ
+function advanceSel() {   // 曲が終わったとき: 予約があればそのまま。予約がなければ、連続オフ＝青い枠は今の曲に残す（社長の希望 12/18）／連続オン＝次の曲へ
   if (sel && sel !== queue[qi] && byId(sel)) return;
+  if (!autoNext) { sel = queue[qi]; render(); updNP(); return; }
   sel = qi + 1 < queue.length ? queue[qi + 1] : (repeat === 1 && queue.length ? queue[0] : null);
   render(); updNP();
 }
