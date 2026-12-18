@@ -205,9 +205,10 @@ function fadeOut() {
   }
   $("fade").classList.add("on"); $("fade").textContent = "フェード中…（取消）";
   fadeTimer = setTimeout(() => {
-    fadeTimer = null; au.pause();
-    if (gainNode) gainNode.gain.cancelScheduledValues(0);
-    applyVol(); $("fade").classList.remove("on"); $("fade").textContent = "フェードアウト";
+    fadeTimer = null;
+    // 音量は 0 のまま止める（ここで元に戻すと、止まりきる前に一瞬大きな音が出る）。元の音量は次に再生を始めるとき（onplay）に戻す
+    if (gainNode) { gainNode.gain.cancelScheduledValues(0); gainNode.gain.value = 0; } else au.volume = 0;
+    au.pause(); $("fade").classList.remove("on"); $("fade").textContent = "フェードアウト";
   }, d * 1000 + 100);
 }
 $("vol").value = Math.round(vol * 100);
@@ -246,7 +247,7 @@ let autoNext = localStorage.getItem("autoNext") === "1";   // 初期は OFF（�
 $("auto").classList.toggle("on", autoNext);
 $("auto").onclick = () => { autoNext = !autoNext; localStorage.setItem("autoNext", autoNext ? "1" : "0"); $("auto").classList.toggle("on", autoNext); };
 au.onended = () => { if (autoNext || repeat === 2) next(true); else { $("play").textContent = "▶"; au.currentTime = 0; } };
-au.onplay = () => $("play").textContent = "⏸";
+au.onplay = () => { $("play").textContent = "⏸"; if (fadeTimer === null) applyVol(); };
 au.onpause = () => $("play").textContent = "▶";
 au.ontimeupdate = () => {
   $("cur").textContent = fmt(au.currentTime); $("dur").textContent = fmt(au.duration);
