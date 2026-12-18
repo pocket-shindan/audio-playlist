@@ -39,6 +39,10 @@ footer{background:#0b1220;padding:10px 12px calc(10px + env(safe-area-inset-bott
 .seek input{flex:1}
 .ctl{display:flex;justify-content:space-between;margin-top:6px}
 .ctl button.on{background:#2563eb}
+footer .vol{display:flex;align-items:center;gap:8px;margin-top:8px;font-size:12px;color:#9ca3af}
+footer .vol input[type=range]{flex:1;min-width:0}
+footer .vol select{font:inherit;background:#374151;color:inherit;border:0;border-radius:8px;padding:7px 4px}
+footer .vol button.on{background:#b45309}
 dialog{background:#1f2937;color:#f3f4f6;border:0;border-radius:14px;max-width:90vw;width:340px}
 dialog::backdrop{background:#0008}
 dialog input[type=text]{width:100%;font:inherit;padding:9px;border-radius:8px;border:0;background:#374151;color:inherit;margin:8px 0}
@@ -56,6 +60,7 @@ dialog .lst{max-height:50vh;overflow-y:auto}
 <footer>
   <div id="np">再生していません</div>
   <div class="seek"><span id="cur">0:00</span><input type="range" id="seek" min="0" max="1000" value="0"><span id="dur">0:00</span></div>
+  <div class="vol"><span id="vic">🔊</span><input type="range" id="vol" min="0" max="100" value="100" aria-label="音量"><button id="fade" title="ゆっくり音を小さくして止める">フェードアウト</button><select id="fsec" aria-label="フェードの長さ"><option value="2">2秒</option><option value="3">3秒</option><option value="5">5秒</option><option value="10">10秒</option></select></div>
   <div class="ctl">
     <button class="ic" id="shuf" title="シャッフル">🔀</button>
     <button class="ic" id="auto" title="曲が終わったら次へ自動再生">連続</button>
@@ -161,12 +166,61 @@ function startQueue(ids, start) {
   }
   playAt(start);
 }
+// ---------- 音量・フェードアウト（iPhone は audio.volume が効かないので Web Audio の gain を使う） ----------
+let ctx = null, gainNode = null, fadeTimer = null;
+let vol = +(localStorage.getItem("vol") ?? 100) / 100;
+function ensureAudio() {
+  if (!ctx) {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      ctx = new AC(); const src = ctx.createMediaElementSource(au);
+      gainNode = ctx.createGain(); src.connect(gainNode); gainNode.connect(ctx.destination);
+    } catch (e) { ctx = null; gainNode = null; }
+  }
+  if (ctx && ctx.state === "suspended") ctx.resume();
+  applyVol();
+}
+function applyVol() { if (gainNode) gainNode.gain.value = vol; else au.volume = vol; }
+function cancelFade() {
+  if (fadeTimer === null) return;
+  clearTimeout(fadeTimer); fadeTimer = null;
+  if (gainNode) gainNode.gain.cancelScheduledValues(0);
+  applyVol(); $("fade").classList.remove("on"); $("fade").textContent = "フェードアウト";
+}
+function fadeOut() {
+  if (au.paused || !au.src) return;
+  if (fadeTimer !== null) { cancelFade(); return; }   // フェード中にもう一度押すと取り消し
+  ensureAudio();
+  const d = +$("fsec").value;
+  if (gainNode) {
+    const now = ctx.currentTime;
+    gainNode.gain.cancelScheduledValues(now);
+    gainNode.gain.setValueAtTime(gainNode.gain.value, now);
+    gainNode.gain.linearRampToValueAtTime(0, now + d);
+  } else { // gain が使えないときの代用（iPhone では音量が変わらない可能性あり）
+    const v0 = au.volume, t0 = Date.now();
+    const iv = setInterval(() => { au.volume = Math.max(0, v0 * (1 - (Date.now() - t0) / (d * 1000))); if (Date.now() - t0 >= d * 1000) clearInterval(iv); }, 50);
+  }
+  $("fade").classList.add("on"); $("fade").textContent = "フェード中…（取消）";
+  fadeTimer = setTimeout(() => {
+    fadeTimer = null; au.pause();
+    if (gainNode) gainNode.gain.cancelScheduledValues(0);
+    applyVol(); $("fade").classList.remove("on"); $("fade").textContent = "フェードアウト";
+  }, d * 1000 + 100);
+}
+$("vol").value = Math.round(vol * 100);
+$("vol").oninput = () => { vol = $("vol").value / 100; localStorage.setItem("vol", $("vol").value); $("vic").textContent = vol === 0 ? "🔇" : "🔊"; if (fadeTimer === null) applyVol(); };
+$("fade").onclick = fadeOut;
+$("fsec").value = localStorage.getItem("fsec") || "3";
+$("fsec").onchange = () => localStorage.setItem("fsec", $("fsec").value);
+
 function playAt(i) {
   if (i < 0 || i >= queue.length) return;
   const t = byId(queue[i]); if (!t) return;
   qi = i;
   if (urlNow) URL.revokeObjectURL(urlNow);
   urlNow = URL.createObjectURL(t.blob);
+  cancelFade(); ensureAudio();
   au.src = urlNow; au.playbackRate = speeds[spdI];
   au.play().catch(() => {});
   $("np").textContent = t.name;
@@ -184,7 +238,7 @@ function prev() {
   if (au.currentTime > 3 || qi <= 0) { au.currentTime = 0; return; }
   playAt(qi - 1);
 }
-function toggle() { if (!au.src) return; au.paused ? au.play() : au.pause(); }
+function toggle() { if (!au.src) return; cancelFade(); ensureAudio(); au.paused ? au.play() : au.pause(); }
 
 let autoNext = localStorage.getItem("autoNext") === "1";   // 初期は OFF（曲が終わったら止まる）
 $("auto").classList.toggle("on", autoNext);
